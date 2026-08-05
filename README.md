@@ -5,10 +5,23 @@ and the agents, assistants, and appliances built on it — private, offline, on
 hardware you already own, down to a Raspberry Pi. No GPU, no cloud, no Python at
 runtime.
 
+**Try it in one minute** — Microsoft's BitNet 2B on a 4 GB Raspberry Pi 5,
+model included, offline after download:
+
+```bash
+curl -L -o geist-bitnet https://github.com/geisten/geistlib/releases/latest/download/geist-bitnet-linux-arm64
+chmod +x geist-bitnet
+./geist-bitnet "The capital of France is"
+```
+
 ## The stack
 
 `geistlib` is the engine; everything else links it in-process. One small C
-library at the bottom, real applications on top.
+library at the bottom, real applications on top — composed at the **stable
+C ABI**, never by patching the core. The engine has no plugin system and no
+opinion about chat templates, tool use, or policy; every project above it is
+small, self-contained, and owns its own product decisions. Many small
+programs, one clean boundary.
 
 ```
         geist-wissen   geistshell   geist-home-assistant   geistagent
