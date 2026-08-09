@@ -53,7 +53,11 @@ static int cli_open(const char *path, struct geist_backend **be, struct geist_mo
     *be    = nullptr;
     *model = nullptr;
     *sess  = nullptr;
-    if (geist_backend_create("auto", nullptr, nullptr, be) != GEIST_OK) {
+    const char *be_name = getenv("GEIST_BACKEND");
+    if (be_name == nullptr || be_name[0] == '\0') {
+        be_name = "auto";
+    }
+    if (geist_backend_create(be_name, nullptr, nullptr, be) != GEIST_OK) {
         fprintf(stderr, "backend_create failed: %s\n", geist_last_create_error());
         return 1;
     }
@@ -376,9 +380,13 @@ int main(int argc, char **argv) {
     }
     if (!geist_embedded && model_path == nullptr) return usage(prog, 2);
 
-    /* "auto" picks the best backend compiled into this build for the host. */
-    struct geist_backend *be = nullptr;
-    if (geist_backend_create("auto", nullptr, nullptr, &be) != GEIST_OK) {
+    /* "auto" picks the best backend compiled in; GEIST_BACKEND overrides. */
+    struct geist_backend *be       = nullptr;
+    const char           *be_name2 = getenv("GEIST_BACKEND");
+    if (be_name2 == nullptr || be_name2[0] == '\0') {
+        be_name2 = "auto";
+    }
+    if (geist_backend_create(be_name2, nullptr, nullptr, &be) != GEIST_OK) {
         fprintf(stderr, "backend_create failed: %s\n", geist_last_create_error());
         return 1;
     }

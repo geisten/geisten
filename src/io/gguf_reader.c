@@ -454,6 +454,13 @@ gguf_parse(void *map, size_t fsize, int fd, bool owns_map, const char **errmsg) 
             return nullptr;
         }
         t->nbytes = (elems / dt->block_elems) * dt->block_bytes;
+        /* I2_S appends ONE fp32 per-tensor scale after the packed codes
+         * (offset elems/4). The fixed-block formula above counts only the
+         * codes, so add the tail scale — otherwise GPU backends upload a
+         * buffer 4 bytes short and the scale read runs past its end. */
+        if (t->dtype == GGUF_TYPE_I2_S) {
+            t->nbytes += 4u;
+        }
         if (ctx->data_offset + t->offset + t->nbytes > fsize) {
             gguf_close(ctx);
             set_err(errmsg, "tensor data past EOF");

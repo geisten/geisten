@@ -390,7 +390,11 @@ int main(int argc, char** argv) {
     }
 
     struct geist_backend* be = nullptr;
-    enum geist_status s = geist_backend_create("auto", nullptr, nullptr, &be);
+    const char* be_name = getenv("GEIST_BACKEND");
+    if (be_name == nullptr || be_name[0] == '\0') {
+        be_name = "auto";
+    }
+    enum geist_status s = geist_backend_create(be_name, nullptr, nullptr, &be);
     if (s != GEIST_OK) {
         fprintf(stderr, "backend create failed: %s\n", geist_last_create_error());
         return 1;

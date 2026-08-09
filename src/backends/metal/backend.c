@@ -511,6 +511,7 @@ struct metal_state {
     void    *q4k_library;
     void    *q4k_n4_library;
     void    *q6k_library;
+    void    *i2s_library;
     void    *q6k_n4_library;
     void    *elem_library;
     void    *elem_simd_library;
@@ -555,6 +556,10 @@ struct metal_state {
     void    *q4k_gate_up_n4_pipeline;
     void    *q6k_function;
     void    *q6k_pipeline;
+    void    *i2s_function;
+    void    *i2s_pipeline;
+    void    *f16_matvec_function;
+    void    *f16_matvec_pipeline;
     void    *q6k_n4_function;
     void    *q6k_n4_pipeline;
     void    *q6k_matmul_m8_function;
@@ -574,6 +579,8 @@ struct metal_state {
     void    *rmsnorm_rows_simd_pipeline;
     void    *gelu_rows_function;
     void    *gelu_rows_pipeline;
+    void    *relu_squared_rows_function;
+    void    *relu_squared_rows_pipeline;
     void    *mul_rows_function;
     void    *mul_rows_pipeline;
     void    *gelu_mul_rows_function;
@@ -702,6 +709,7 @@ struct metal_state {
     bool                             use_ple_proj_norm_fused;
     bool                             use_rmsnorm_simd;
     bool                             use_q6k_n4;
+    bool                             use_i2s; /* experimental ternary decode, GEIST_METAL_I2S, default off */
     bool                             profile_enabled;
     bool                      skip_next_dispatch; /* subtractive profiler: drop the next dispatch */
     struct metal_profile_stat profile[METAL_PROFILE_STAGE_COUNT];
@@ -765,6 +773,22 @@ struct metal_q4k_params {
 struct metal_q4k_quant_x_params {
     uint32_t n_in;
     uint32_t x_offset;
+};
+
+/* I2_S ternary matvec params: q6k layout + a trailing per-tensor fp32 scale
+ * (host reads it from the weight tail). Must match `struct Params` in
+ * metal_i2s_source byte-for-byte. */
+struct metal_i2s_params {
+    uint32_t n_in;
+    uint32_t n_out;
+    uint32_t rows;
+    uint32_t blocks_per_row;
+    uint32_t x_offset;
+    uint32_t w_byte_offset;
+    uint32_t y_offset;
+    uint32_t x_row_stride;
+    uint32_t y_row_stride;
+    float    scale;
 };
 
 struct metal_q4k_w4a8_params {
@@ -1342,6 +1366,62 @@ static const char metal_q6k_source[] =
         "mem_threadgroup);}if(lid==0u){for(uint m=0u;m<8u;m++){uint "
         "batch=batch_base+m;if(batch<p.rows){y[p.y_offset+batch*p.y_row_stride+row]=partial[m][0];}"
         "}}}\n";
+
+/* I2_S ternary (BitNet W1.58 x A16) decode matvec. Cloned from matvec_q6k:
+ * one output row per threadgroup.x, 256 threads tree-reduce over n_in.
+ * Weights are {-1,0,+1} packed 2 bits/elem in 256-elem/64-byte blocks with a
+ * SINGLE fp32 per-tensor scale (host reads it from the tensor tail and passes
+ * it in Params.scale — the hot loop never touches a scale). Within a byte the
+ * four 2-bit fields are REVERSE order: elem (h*128+g*32+bb) sits in byte
+ * (h*32+bb) at shift (6-2g). The trit->float is the "multiply" — free on GPU
+ * FMA — so no int8/SDOT games; scale folds once at the end. Layout verified
+ * by scratchpad/i2s_deq_check.c against cpu_x86/kernel_i2s.h. */
+static const char metal_i2s_source[] =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "struct Params{uint "
+        "n_in,n_out,rows,blocks_per_row,x_offset,w_byte_offset,y_offset,x_row_stride,y_row_stride;"
+        "float scale;};\n"
+        /* Amortized: thread `lid` owns element position ib=lid in EVERY
+         * 256-block, so h/g/bb/shift are constant per thread — hoisted out of
+         * the loop. The hot loop does ZERO integer divides: byte address just
+         * += 64 per block, activation += 256. (deqi2s recomputed k/256,k%128,…
+         * every element — the decode latency floor.) Layout verified vs
+         * cpu_x86/kernel_i2s.h by scratchpad/i2s_deq_check.c + greedy A/B. */
+        "kernel void matvec_i2s(device const float*x[[buffer(0)]],device const "
+        "uchar*w[[buffer(1)]],device float*y[[buffer(2)]],constant Params&p[[buffer(3)]],uint3 "
+        "tg[[threadgroup_position_in_grid]],uint lid[[thread_index_in_threadgroup]]){threadgroup "
+        "float partial[256];uint row=tg.x,batch=tg.y;if(row>=p.n_out||batch>=p.rows){return;}uint "
+        "h=lid>>7u,rem=lid&127u,g=rem>>5u,bb=rem&31u,shift=6u-2u*g,byteoff=h*32u+bb;uint "
+        "base=p.w_byte_offset+row*p.blocks_per_row*64u+byteoff,nblk=p.n_in>>8u;device const "
+        "float*xb=x+p.x_offset+batch*p.x_row_stride+lid;float sum=0.0f;for(uint "
+        "i=0u;i<nblk;i++){uint byte=uint(w[base+i*64u]);int "
+        "code=int((byte>>shift)&3u);sum+=float(code-1)*xb[i*256u];}"
+        "partial[lid]=sum;threadgroup_barrier(mem_flags::mem_threadgroup);for(uint "
+        "stride=128u;stride>0u;stride>>=1u){if(lid<stride){partial[lid]+=partial[lid+stride];}"
+        "threadgroup_barrier(mem_flags::mem_threadgroup);}if(lid==0u){y[p.y_offset+batch*p.y_row_"
+        "stride+row]=partial[0]*p.scale;}}\n"
+        /* BitNet FFN activation relu(x)^2 (elementwise, in-place-safe). Lives in
+         * the i2s library to stay under the C99 4095-char literal cap on the
+         * shared elem source; Sc mirrors metal_scale_rows_params (scale unused). */
+        "struct Sc{uint rows,cols,x_offset,y_offset,x_row_stride,y_row_stride;float scale;};\n"
+        "kernel void relu_squared_rows(device const float*x[[buffer(0)]],device "
+        "float*y[[buffer(1)]],constant Sc&p[[buffer(2)]],uint gid[[thread_position_in_grid]]){uint "
+        "total=p.rows*p.cols;if(gid>=total){return;}uint "
+        "r=gid/p.cols,c=gid-r*p.cols;float v=x[p.x_offset+r*p.x_row_stride+c];float "
+        "rr=fmax(v,0.0f);y[p.y_offset+r*p.y_row_stride+c]=rr*rr;}\n"
+        /* F16 dense matvec/matmul for BitNet's tied lm_head (token_embd is F16;
+         * metal had no F16 weight kernel). Weight is device const half*, offsets
+         * in half elements. Mirrors matmul_f32 with float(w[...]) conversion. */
+        "struct Pf{uint ni,no,rows,xo,wo,yo,xs,ys;};\n"
+        "kernel void matvec_f16(device const float*x[[buffer(0)]],device const "
+        "half*w[[buffer(1)]],device float*y[[buffer(2)]],constant Pf&p[[buffer(3)]],uint3 "
+        "tg[[threadgroup_position_in_grid]],uint lid[[thread_index_in_threadgroup]]){threadgroup "
+        "float part[256];uint row=tg.x,b=tg.y;if(row>=p.no||b>=p.rows)return;float s=0.0f;for(uint "
+        "k=lid;k<p.ni;k+=256u){s+=x[p.xo+b*p.xs+k]*float(w[p.wo+row*p.ni+k]);}part[lid]=s;"
+        "threadgroup_barrier(mem_flags::mem_threadgroup);for(uint "
+        "st=128u;st>0u;st>>=1u){if(lid<st){part[lid]+=part[lid+st];}threadgroup_barrier(mem_flags::"
+        "mem_threadgroup);}if(lid==0u){y[p.yo+b*p.ys+row]=part[0];}}\n";
 
 /* 64x32 q6k GEMM (NK=8, proven tile structure). Weight staging dequants one
  * 8-elem k-run per thread: d and the int8 scale load once per run instead of
@@ -3155,6 +3235,8 @@ static void metal_destroy_state(struct geist_backend *be, struct metal_state *st
         metal_msg_send_void0(st, st->mul_rows_function, "release");
         metal_msg_send_void0(st, st->gelu_rows_pipeline, "release");
         metal_msg_send_void0(st, st->gelu_rows_function, "release");
+        metal_msg_send_void0(st, st->relu_squared_rows_pipeline, "release");
+        metal_msg_send_void0(st, st->relu_squared_rows_function, "release");
         metal_msg_send_void0(st, st->rmsnorm_rows_simd_pipeline, "release");
         metal_msg_send_void0(st, st->rmsnorm_rows_simd_function, "release");
         metal_msg_send_void0(st, st->rmsnorm_rows_pipeline, "release");
@@ -3175,6 +3257,10 @@ static void metal_destroy_state(struct geist_backend *be, struct metal_state *st
         metal_msg_send_void0(st, st->q4k_gate_up_function, "release");
         metal_msg_send_void0(st, st->q6k_pipeline, "release");
         metal_msg_send_void0(st, st->q6k_function, "release");
+        metal_msg_send_void0(st, st->i2s_pipeline, "release");
+        metal_msg_send_void0(st, st->i2s_function, "release");
+        metal_msg_send_void0(st, st->f16_matvec_pipeline, "release");
+        metal_msg_send_void0(st, st->f16_matvec_function, "release");
         metal_msg_send_void0(st, st->q4k_matmul_m8_pipeline, "release");
         metal_msg_send_void0(st, st->q4k_matmul_m8_function, "release");
         metal_msg_send_void0(st, st->q4k_matmul_m16_pipeline, "release");
@@ -3221,6 +3307,7 @@ static void metal_destroy_state(struct geist_backend *be, struct metal_state *st
         metal_msg_send_void0(st, st->q4k_mm_sg_fast_library, "release");
         metal_msg_send_void0(st, st->q6k_n4_library, "release");
         metal_msg_send_void0(st, st->q6k_library, "release");
+        metal_msg_send_void0(st, st->i2s_library, "release");
         metal_msg_send_void0(st, st->q4k_library, "release");
         metal_msg_send_void0(st, st->attn_f16_library, "release");
         metal_msg_send_void0(st, st->command_queue, "release");
@@ -3249,6 +3336,10 @@ static void metal_destroy_state(struct geist_backend *be, struct metal_state *st
     st->q4k_mm_sg_fast_library                = nullptr;
     st->q6k_pipeline                          = nullptr;
     st->q6k_function                          = nullptr;
+    st->i2s_pipeline                          = nullptr;
+    st->i2s_function                          = nullptr;
+    st->f16_matvec_pipeline                   = nullptr;
+    st->f16_matvec_function                   = nullptr;
     st->q6k_n4_pipeline                       = nullptr;
     st->q6k_n4_function                       = nullptr;
     st->q6k_matmul_m8_pipeline                = nullptr;
@@ -3272,6 +3363,8 @@ static void metal_destroy_state(struct geist_backend *be, struct metal_state *st
     st->rmsnorm_rows_simd_function            = nullptr;
     st->gelu_rows_pipeline                    = nullptr;
     st->gelu_rows_function                    = nullptr;
+    st->relu_squared_rows_pipeline            = nullptr;
+    st->relu_squared_rows_function            = nullptr;
     st->mul_rows_pipeline                     = nullptr;
     st->mul_rows_function                     = nullptr;
     st->gelu_mul_rows_pipeline                = nullptr;
@@ -3362,6 +3455,7 @@ static void metal_destroy_state(struct geist_backend *be, struct metal_state *st
     st->q4k_m16_n2_library                    = nullptr;
     st->q6k_n4_library                        = nullptr;
     st->q6k_library                           = nullptr;
+    st->i2s_library                           = nullptr;
     st->q4k_library                           = nullptr;
     st->q4k_qk_library                        = nullptr;
     st->command_queue                         = nullptr;
@@ -3943,6 +4037,34 @@ static bool metal_tensor_is_f32_matrix(const struct geist_tensor *t,
     return true;
 }
 
+/* F16 dense 2D weight [out,n] (e.g. BitNet's tied lm_head = token_embd).
+ * out_offset is in HALF elements so the kernel can index device const half*. */
+static bool metal_tensor_is_f16_matrix(const struct geist_tensor *t,
+                                       size_t                    *out_rows,
+                                       size_t                    *out_cols,
+                                       size_t                    *out_offset_halfs,
+                                       size_t                    *out_row_stride) {
+    if (t == nullptr || t->buffer == nullptr || t->dtype != GEIST_DTYPE_F16 ||
+        t->layout != GEIST_LAYOUT_DENSE || t->ndim != 2 || t->shape[0] <= 0 || t->shape[1] <= 0 ||
+        t->stride[0] != t->shape[1] || t->stride[1] != 1 || t->offset % sizeof(uint16_t) != 0) {
+        return false;
+    }
+    const size_t rows = (size_t) t->shape[0];
+    const size_t cols = (size_t) t->shape[1];
+    if (rows > SIZE_MAX / cols) {
+        return false;
+    }
+    const size_t elems = rows * cols;
+    if (t->offset > t->buffer->bytes || elems > (t->buffer->bytes - t->offset) / sizeof(uint16_t)) {
+        return false;
+    }
+    *out_rows         = rows;
+    *out_cols         = cols;
+    *out_offset_halfs = t->offset / sizeof(uint16_t);
+    *out_row_stride   = cols;
+    return true;
+}
+
 /* Like metal_tensor_is_f32_matrix but accepts a row stride wider than the
  * column count (a strided view into a larger slab, e.g. the per-layer PLE
  * slice). Kernels take the row stride from their params. */
@@ -4053,6 +4175,34 @@ static bool metal_tensor_is_q6k_matrix(const struct geist_tensor *t,
     return true;
 }
 
+/* I2_S ternary weight matrix: 256-elem/64-byte blocks + a single trailing
+ * fp32 per-tensor scale (so tensor bytes = rows*bpr*64 + 4). The scale is
+ * read separately by the caller from offset + n_out*n_in/4. */
+static bool metal_tensor_is_i2s_matrix(const struct geist_tensor *t,
+                                       size_t                    *out_rows,
+                                       size_t                    *out_cols,
+                                       size_t                    *out_offset_bytes) {
+    if (t == nullptr || t->buffer == nullptr || t->dtype != GEIST_DTYPE_I2_S ||
+        t->layout != GEIST_LAYOUT_BLOCK_QUANTIZED || t->ndim != 2 || t->shape[0] <= 0 ||
+        t->shape[1] <= 0 || ((size_t) t->shape[1] % 256u) != 0) {
+        return false;
+    }
+    const size_t rows           = (size_t) t->shape[0];
+    const size_t cols           = (size_t) t->shape[1];
+    const size_t blocks_per_row = cols / 256u;
+    if (rows > SIZE_MAX / blocks_per_row || rows * blocks_per_row > (SIZE_MAX - 4u) / 64u) {
+        return false;
+    }
+    const size_t bytes = rows * blocks_per_row * 64u + 4u; /* codes + tail scale */
+    if (t->offset > t->buffer->bytes || bytes > t->buffer->bytes - t->offset) {
+        return false;
+    }
+    *out_rows         = rows;
+    *out_cols         = cols;
+    *out_offset_bytes = t->offset;
+    return true;
+}
+
 [[nodiscard]] static enum geist_status metal_create_named_pipeline(struct geist_backend *be,
                                                                    void                 *library,
                                                                    void                 *ns_string,
@@ -4103,9 +4253,11 @@ static bool metal_tensor_is_q6k_matrix(const struct geist_tensor *t,
         st->q4k_matmul_m8_pipeline != nullptr && st->q4k_matmul_m16_pipeline != nullptr &&
         st->q4k_matmul_m16_n2_pipeline != nullptr &&
         (!st->use_q4k_mm_sg || st->q4k_mm_sg_pipeline != nullptr) && st->q6k_pipeline != nullptr &&
+        st->i2s_pipeline != nullptr && st->f16_matvec_pipeline != nullptr &&
         st->q6k_n4_pipeline != nullptr && st->q6k_matmul_m8_pipeline != nullptr &&
         st->q6k_matmul_m16_pipeline != nullptr && st->rmsnorm_rows_pipeline != nullptr &&
         st->rmsnorm_rows_simd_pipeline != nullptr && st->gelu_rows_pipeline != nullptr &&
+        st->relu_squared_rows_pipeline != nullptr &&
         st->mul_rows_pipeline != nullptr && st->gelu_mul_rows_pipeline != nullptr &&
         st->add_rows_pipeline != nullptr && st->scale_rows_pipeline != nullptr &&
         st->rmsnorm_add_rows_pipeline != nullptr && st->rmsnorm_add_rows_simd_pipeline != nullptr &&
@@ -4142,6 +4294,8 @@ static bool metal_tensor_is_q6k_matrix(const struct geist_tensor *t,
             st, ns_string, "stringWithUTF8String:", metal_q4k_pair_n4_source);
     void *q6_source =
             metal_msg_send_id_cstr(st, ns_string, "stringWithUTF8String:", metal_q6k_source);
+    void *i2s_source =
+            metal_msg_send_id_cstr(st, ns_string, "stringWithUTF8String:", metal_i2s_source);
     void *q6_mm_sg_source =
             metal_msg_send_id_cstr(st, ns_string, "stringWithUTF8String:", metal_q6k_mm_sg_source);
     void *q6_mm_sg_fast_source = metal_msg_send_id_cstr(
@@ -4174,6 +4328,7 @@ static bool metal_tensor_is_q6k_matrix(const struct geist_tensor *t,
     if (source == nullptr || q4k_n4_source == nullptr || q4k_m16_source == nullptr ||
         q4k_m16_n2_source == nullptr || (st->use_q4k_mm_sg && q4k_mm_sg_ns_source == nullptr) ||
         q4k_gate_up_n4_src == nullptr || q4k_pair_n4_src == nullptr || q6_source == nullptr ||
+        i2s_source == nullptr ||
         q6_n4_source == nullptr || q6_m16_source == nullptr || elem_source == nullptr ||
         elem_simd_source == nullptr || embed_source == nullptr || f32_source == nullptr) {
         geist_backend_set_error(be, GEIST_E_BACKEND, "metal: failed to create shader source");
@@ -4303,6 +4458,18 @@ static bool metal_tensor_is_q6k_matrix(const struct geist_tensor *t,
         geist_backend_set_error(be,
                                 GEIST_E_BACKEND,
                                 "metal: Q6_K shader compile failed%s%s",
+                                msg != nullptr ? ": " : "",
+                                msg != nullptr ? msg : "");
+        return GEIST_E_BACKEND;
+    }
+    err             = nullptr;
+    st->i2s_library = metal_msg_send_id_id_id_err(
+            st, st->device, "newLibraryWithSource:options:error:", i2s_source, nullptr, &err);
+    if (st->i2s_library == nullptr) {
+        const char *msg = metal_nserror_message(st, err);
+        geist_backend_set_error(be,
+                                GEIST_E_BACKEND,
+                                "metal: I2_S shader compile failed%s%s",
                                 msg != nullptr ? ": " : "",
                                 msg != nullptr ? msg : "");
         return GEIST_E_BACKEND;
@@ -4478,6 +4645,10 @@ static bool metal_tensor_is_q6k_matrix(const struct geist_tensor *t,
                 be, st->q6k_library, ns_string, "matvec_q6k", &st->q6k_function, &st->q6k_pipeline);
     }
     if (s == GEIST_OK) {
+        s = metal_create_named_pipeline(
+                be, st->i2s_library, ns_string, "matvec_i2s", &st->i2s_function, &st->i2s_pipeline);
+    }
+    if (s == GEIST_OK) {
         s = metal_create_named_pipeline(be,
                                         st->q6k_mm_sg_library,
                                         ns_string,
@@ -4540,6 +4711,22 @@ static bool metal_tensor_is_q6k_matrix(const struct geist_tensor *t,
                                         "gelu_rows",
                                         &st->gelu_rows_function,
                                         &st->gelu_rows_pipeline);
+    }
+    if (s == GEIST_OK) {
+        s = metal_create_named_pipeline(be,
+                                        st->i2s_library,
+                                        ns_string,
+                                        "relu_squared_rows",
+                                        &st->relu_squared_rows_function,
+                                        &st->relu_squared_rows_pipeline);
+    }
+    if (s == GEIST_OK) {
+        s = metal_create_named_pipeline(be,
+                                        st->i2s_library,
+                                        ns_string,
+                                        "matvec_f16",
+                                        &st->f16_matvec_function,
+                                        &st->f16_matvec_pipeline);
     }
     if (s == GEIST_OK) {
         s = metal_create_named_pipeline(be,
@@ -5406,6 +5593,31 @@ static void metal_encode_gelu_rows(struct metal_state                   *st,
     metal_msg_send_dispatch(st, enc, groups, threads);
 }
 
+/* BitNet FFN activation: relu(x)^2, elementwise in-place. Same Sc params +
+ * dispatch shape as gelu_rows; ponytail: reuse the gelu profile bucket. */
+static void metal_encode_relu_squared_rows(struct metal_state                   *st,
+                                           void                                 *enc,
+                                           const struct geist_tensor            *x,
+                                           const struct geist_tensor            *y,
+                                           const struct metal_scale_rows_params *params) {
+    metal_msg_send_set_pipeline(st, enc, st->relu_squared_rows_pipeline);
+    metal_msg_send_set_buffer(st, enc, x->buffer->buffer, 0, 0);
+    metal_msg_send_set_buffer(st, enc, y->buffer->buffer, 0, 1);
+    metal_msg_send_set_bytes(st, enc, params, sizeof(*params), 2);
+    const struct metal_size groups = {
+            .width  = (params->rows * params->cols + METAL_ELEM_THREADS - 1u) / METAL_ELEM_THREADS,
+            .height = 1,
+            .depth  = 1,
+    };
+    const struct metal_size threads = {
+            .width  = METAL_ELEM_THREADS,
+            .height = 1,
+            .depth  = 1,
+    };
+    metal_profile_add_dispatch(st, METAL_PROFILE_DISPATCH_GELU_ROWS, groups);
+    metal_msg_send_dispatch(st, enc, groups, threads);
+}
+
 static void metal_encode_embed_lookup_scaled(struct metal_state              *st,
                                              void                            *enc,
                                              const struct geist_tensor       *embed_table,
@@ -6028,6 +6240,55 @@ static void metal_encode_f32_matmul(struct metal_state            *st,
 }
 
 [[nodiscard]] static enum geist_status
+metal_relu_squared(struct geist_backend *be, const struct geist_tensor *x, struct geist_tensor *y) {
+
+    if (be == nullptr || be->state == nullptr) {
+        return GEIST_E_INVALID_ARG;
+    }
+    size_t rows = 0, cols = 0, x_off = 0, x_stride = 0;
+    size_t y_rows = 0, y_cols = 0, y_off = 0, y_stride = 0;
+    if (!metal_tensor_is_f32_rows(x, &rows, &cols, &x_off, &x_stride) ||
+        !metal_tensor_is_f32_rows(y, &y_rows, &y_cols, &y_off, &y_stride) || y_rows != rows ||
+        y_cols != cols) {
+        return GEIST_E_UNSUPPORTED;
+    }
+    if (rows > UINT32_MAX || cols > UINT32_MAX || x_off > UINT32_MAX || y_off > UINT32_MAX ||
+        x_stride > UINT32_MAX || y_stride > UINT32_MAX || x->buffer->owner != be->state ||
+        y->buffer->owner != be->state) {
+        return GEIST_E_INVALID_ARG;
+    }
+    enum geist_status s = metal_ensure_q4k_pipeline(be);
+    if (s != GEIST_OK) {
+        return s;
+    }
+    struct metal_state                  *st     = be->state;
+    const struct metal_scale_rows_params params = {
+            .rows         = (uint32_t) rows,
+            .cols         = (uint32_t) cols,
+            .x_offset     = (uint32_t) x_off,
+            .y_offset     = (uint32_t) y_off,
+            .x_row_stride = (uint32_t) x_stride,
+            .y_row_stride = (uint32_t) y_stride,
+            .scale        = 0.0f,
+    };
+    if (st->sequence_active) {
+        metal_encode_relu_squared_rows(st, metal_sequence_encoder(st), x, y, &params);
+        st->sequence_has_work = true;
+        return GEIST_OK;
+    }
+    void *cmd = metal_msg_send_id0(st, st->command_queue, "commandBuffer");
+    void *enc = cmd != nullptr ? metal_msg_send_id0(st, cmd, "computeCommandEncoder") : nullptr;
+    if (cmd == nullptr || enc == nullptr) {
+        return GEIST_E_BACKEND;
+    }
+    metal_encode_relu_squared_rows(st, enc, x, y, &params);
+    metal_msg_send_void0(st, enc, "endEncoding");
+    metal_msg_send_void0(st, cmd, "commit");
+    metal_msg_send_void0(st, cmd, "waitUntilCompleted");
+    return metal_msg_send_id0(st, cmd, "error") == nullptr ? GEIST_OK : GEIST_E_BACKEND;
+}
+
+[[nodiscard]] static enum geist_status
 metal_gelu_tanh(struct geist_backend *be, const struct geist_tensor *x, struct geist_tensor *y) {
 
     if (be == nullptr || be->state == nullptr) {
@@ -6606,6 +6867,282 @@ metal_embedding_lookup(struct geist_backend      *be,
                                                         const struct geist_tensor *w,
                                                         struct geist_tensor       *y) {
     return metal_q6k_linear(be, x, w, y, true);
+}
+
+static void metal_encode_i2s_linear(struct metal_state            *st,
+                                    void                          *enc,
+                                    const struct geist_tensor     *x,
+                                    const struct geist_tensor     *w,
+                                    const struct geist_tensor     *y,
+                                    const struct metal_i2s_params *params) {
+    /* One kernel for decode AND prefill: matvec_i2s iterates batch rows via
+     * tg.y, so height=rows covers m>1 correctly (no GEMM tile — prefill is
+     * unoptimized but correct; the ternary byte-count win lives in decode). */
+    metal_msg_send_set_pipeline(st, enc, st->i2s_pipeline);
+    metal_msg_send_set_buffer(st, enc, x->buffer->buffer, 0, 0);
+    metal_msg_send_set_buffer(st, enc, w->buffer->buffer, 0, 1);
+    metal_msg_send_set_buffer(st, enc, y->buffer->buffer, 0, 2);
+    metal_msg_send_set_bytes(st, enc, params, sizeof(*params), 3);
+    const struct metal_size groups = {
+            .width  = params->n_out,
+            .height = params->rows,
+            .depth  = 1,
+    };
+    const struct metal_size threads = {
+            .width  = METAL_Q4K_THREADS_PER_ROW, /* 256 — matches partial[256] + k+=256 stride */
+            .height = 1,
+            .depth  = 1,
+    };
+    /* ponytail: reuse the q6k profile bucket; no dedicated I2_S enum yet. */
+    metal_profile_add_dispatch(st, METAL_PROFILE_DISPATCH_Q6K_LINEAR_BASE, groups);
+    metal_msg_send_dispatch(st, enc, groups, threads);
+}
+
+[[nodiscard]] static enum geist_status metal_i2s_linear(struct geist_backend      *be,
+                                                        const struct geist_tensor *x,
+                                                        const struct geist_tensor *w,
+                                                        struct geist_tensor       *y,
+                                                        bool                       matrix) {
+    if (be == nullptr || be->state == nullptr) {
+        return GEIST_E_INVALID_ARG;
+    }
+    size_t rows = 1, n_in = 0, x_offset = 0, x_row_stride = 0;
+    size_t y_rows = 1, y_cols = 0, y_offset = 0, y_row_stride = 0;
+    size_t n_out = 0, w_cols = 0, w_offset = 0;
+    bool   ok = false;
+    if (matrix) {
+        ok = metal_tensor_is_f32_matrix(x, &rows, &n_in, &x_offset, &x_row_stride) &&
+             metal_tensor_is_f32_matrix(y, &y_rows, &y_cols, &y_offset, &y_row_stride) &&
+             y_rows == rows;
+    } else {
+        ok           = metal_tensor_is_f32_vector(x, &n_in, &x_offset) &&
+                       metal_tensor_is_f32_vector(y, &y_cols, &y_offset);
+        x_row_stride = n_in;
+        y_row_stride = y_cols;
+    }
+    if (!ok || !metal_tensor_is_i2s_matrix(w, &n_out, &w_cols, &w_offset) || w_cols != n_in ||
+        y_cols != n_out) {
+        geist_backend_set_error(
+                be,
+                GEIST_E_UNSUPPORTED,
+                matrix ? "metal I2_S matmul: expected x F32 [rows,n], w I2_S [out,n], y F32 "
+                         "[rows,out]"
+                       : "metal I2_S matvec: expected x F32 [n], w I2_S [out,n], y F32 [out]");
+        return GEIST_E_UNSUPPORTED;
+    }
+    if (rows > UINT32_MAX || n_in > UINT32_MAX || n_out > UINT32_MAX || x_offset > UINT32_MAX ||
+        y_offset > UINT32_MAX || w_offset > UINT32_MAX || x_row_stride > UINT32_MAX ||
+        y_row_stride > UINT32_MAX) {
+        geist_backend_set_error(be, GEIST_E_INVALID_ARG, "metal I2_S linear: tensor too large");
+        return GEIST_E_INVALID_ARG;
+    }
+    if (x->buffer->owner != be->state || w->buffer->owner != be->state ||
+        y->buffer->owner != be->state) {
+        return GEIST_E_INVALID_ARG;
+    }
+    /* per-tensor fp32 scale sits right after the packed codes (n_out*n_in/4) */
+    if (w->buffer->mapped == nullptr) {
+        geist_backend_set_error(
+                be, GEIST_E_BACKEND, "metal I2_S linear: weight buffer not host-mapped");
+        return GEIST_E_BACKEND;
+    }
+    float        scale;
+    const size_t scale_off = w_offset + (size_t) n_out * n_in / 4u;
+    memcpy(&scale, (const uint8_t *) w->buffer->mapped + scale_off, sizeof scale);
+
+    enum geist_status s = metal_ensure_q4k_pipeline(be);
+    if (s != GEIST_OK) {
+        return s;
+    }
+
+    struct metal_state           *st     = be->state;
+    const struct metal_i2s_params params = {
+            .n_in           = (uint32_t) n_in,
+            .n_out          = (uint32_t) n_out,
+            .rows           = (uint32_t) rows,
+            .blocks_per_row = (uint32_t) (n_in / 256u),
+            .x_offset       = (uint32_t) x_offset,
+            .w_byte_offset  = (uint32_t) w_offset,
+            .y_offset       = (uint32_t) y_offset,
+            .x_row_stride   = (uint32_t) x_row_stride,
+            .y_row_stride   = (uint32_t) y_row_stride,
+            .scale          = scale,
+    };
+
+    if (st->sequence_active) {
+        if (st->sequence_compute_encoder == nullptr) {
+            geist_backend_set_error(
+                    be, GEIST_E_BACKEND, "metal I2_S linear: command sequence has no encoder");
+            return GEIST_E_BACKEND;
+        }
+        metal_encode_i2s_linear(st, metal_sequence_encoder(st), x, w, y, &params);
+        st->sequence_has_work = true;
+        return GEIST_OK;
+    }
+
+    void *cmd = metal_msg_send_id0(st, st->command_queue, "commandBuffer");
+    if (cmd == nullptr) {
+        geist_backend_set_error(be, GEIST_E_BACKEND, "metal I2_S linear: command buffer failed");
+        return GEIST_E_BACKEND;
+    }
+    void *enc = metal_msg_send_id0(st, cmd, "computeCommandEncoder");
+    if (enc == nullptr) {
+        geist_backend_set_error(be, GEIST_E_BACKEND, "metal I2_S linear: encoder failed");
+        return GEIST_E_BACKEND;
+    }
+
+    metal_encode_i2s_linear(st, enc, x, w, y, &params);
+    metal_msg_send_void0(st, enc, "endEncoding");
+    metal_msg_send_void0(st, cmd, "commit");
+    metal_msg_send_void0(st, cmd, "waitUntilCompleted");
+
+    void *err = metal_msg_send_id0(st, cmd, "error");
+    if (err != nullptr) {
+        const char *msg = metal_nserror_message(st, err);
+        geist_backend_set_error(be,
+                                GEIST_E_BACKEND,
+                                "metal I2_S linear: command failed%s%s",
+                                msg != nullptr ? ": " : "",
+                                msg != nullptr ? msg : "");
+        return GEIST_E_BACKEND;
+    }
+    return GEIST_OK;
+}
+
+[[nodiscard]] static enum geist_status metal_matvec_i2s(struct geist_backend      *be,
+                                                        const struct geist_tensor *x,
+                                                        const struct geist_tensor *w,
+                                                        struct geist_tensor       *y) {
+    return metal_i2s_linear(be, x, w, y, false);
+}
+
+[[nodiscard]] static enum geist_status metal_matmul_i2s(struct geist_backend      *be,
+                                                        const struct geist_tensor *x,
+                                                        const struct geist_tensor *w,
+                                                        struct geist_tensor       *y) {
+    return metal_i2s_linear(be, x, w, y, true);
+}
+
+static void metal_encode_f16_matvec(struct metal_state            *st,
+                                    void                          *enc,
+                                    const struct geist_tensor     *x,
+                                    const struct geist_tensor     *w,
+                                    const struct geist_tensor     *y,
+                                    const struct metal_f32_params *params) {
+    /* One kernel for decode + prefill via tg.y batch rows (like matvec_i2s). */
+    metal_msg_send_set_pipeline(st, enc, st->f16_matvec_pipeline);
+    metal_msg_send_set_buffer(st, enc, x->buffer->buffer, 0, 0);
+    metal_msg_send_set_buffer(st, enc, w->buffer->buffer, 0, 1);
+    metal_msg_send_set_buffer(st, enc, y->buffer->buffer, 0, 2);
+    metal_msg_send_set_bytes(st, enc, params, sizeof(*params), 3);
+    const struct metal_size groups = {
+            .width  = params->n_out,
+            .height = params->rows,
+            .depth  = 1,
+    };
+    const struct metal_size threads = {
+            .width  = METAL_Q4K_THREADS_PER_ROW, /* 256 — matches part[256] */
+            .height = 1,
+            .depth  = 1,
+    };
+    metal_profile_add_dispatch(st, METAL_PROFILE_DISPATCH_F32_MATMUL, groups);
+    metal_msg_send_dispatch(st, enc, groups, threads);
+}
+
+/* F16 dense linear (BitNet's tied lm_head). Decode-hot: the 128256×2560 F16
+ * head is the biggest single weight; this keeps it on the GPU rather than
+ * falling to the host. */
+[[nodiscard]] static enum geist_status metal_f16_linear(struct geist_backend      *be,
+                                                        const struct geist_tensor *x,
+                                                        const struct geist_tensor *w,
+                                                        struct geist_tensor       *y,
+                                                        bool                       matrix) {
+    if (be == nullptr || be->state == nullptr) {
+        return GEIST_E_INVALID_ARG;
+    }
+    size_t rows = 1, n_in = 0, x_offset = 0, x_row_stride = 0;
+    size_t y_rows = 1, y_cols = 0, y_offset = 0, y_row_stride = 0;
+    size_t w_rows = 0, w_cols = 0, w_offset = 0, w_row_stride = 0;
+    bool   ok = false;
+    if (matrix) {
+        ok = metal_tensor_is_f32_matrix(x, &rows, &n_in, &x_offset, &x_row_stride) &&
+             metal_tensor_is_f32_matrix(y, &y_rows, &y_cols, &y_offset, &y_row_stride);
+    } else {
+        ok           = metal_tensor_is_f32_vector(x, &n_in, &x_offset) &&
+                       metal_tensor_is_f32_vector(y, &y_cols, &y_offset);
+        x_row_stride = n_in;
+        y_row_stride = y_cols;
+    }
+    ok = ok && metal_tensor_is_f16_matrix(w, &w_rows, &w_cols, &w_offset, &w_row_stride) &&
+         w_cols == n_in && y_cols == w_rows && y_rows == rows;
+    if (!ok) {
+        geist_backend_set_error(
+                be,
+                GEIST_E_UNSUPPORTED,
+                matrix ? "metal F16 matmul: expected x F32 [rows,n], w F16 [out,n], y F32 "
+                         "[rows,out]"
+                       : "metal F16 matvec: expected x F32 [n], w F16 [out,n], y F32 [out]");
+        return GEIST_E_UNSUPPORTED;
+    }
+    if (rows > UINT32_MAX || n_in > UINT32_MAX || w_rows > UINT32_MAX || x_offset > UINT32_MAX ||
+        w_offset > UINT32_MAX || y_offset > UINT32_MAX || x_row_stride > UINT32_MAX ||
+        y_row_stride > UINT32_MAX) {
+        return GEIST_E_INVALID_ARG;
+    }
+    if (x->buffer->owner != be->state || w->buffer->owner != be->state ||
+        y->buffer->owner != be->state) {
+        return GEIST_E_INVALID_ARG;
+    }
+    enum geist_status s = metal_ensure_q4k_pipeline(be);
+    if (s != GEIST_OK) {
+        return s;
+    }
+    struct metal_state           *st     = be->state;
+    const struct metal_f32_params params = {
+            .n_in         = (uint32_t) n_in,
+            .n_out        = (uint32_t) w_rows,
+            .rows         = (uint32_t) rows,
+            .x_offset     = (uint32_t) x_offset,
+            .w_offset     = (uint32_t) w_offset,
+            .y_offset     = (uint32_t) y_offset,
+            .x_row_stride = (uint32_t) x_row_stride,
+            .y_row_stride = (uint32_t) y_row_stride,
+    };
+    if (st->sequence_active) {
+        if (st->sequence_compute_encoder == nullptr) {
+            geist_backend_set_error(
+                    be, GEIST_E_BACKEND, "metal F16 linear: command sequence has no encoder");
+            return GEIST_E_BACKEND;
+        }
+        metal_encode_f16_matvec(st, metal_sequence_encoder(st), x, w, y, &params);
+        st->sequence_has_work = true;
+        return GEIST_OK;
+    }
+    void *cmd = metal_msg_send_id0(st, st->command_queue, "commandBuffer");
+    void *enc = cmd != nullptr ? metal_msg_send_id0(st, cmd, "computeCommandEncoder") : nullptr;
+    if (cmd == nullptr || enc == nullptr) {
+        geist_backend_set_error(be, GEIST_E_BACKEND, "metal F16 linear: encoder failed");
+        return GEIST_E_BACKEND;
+    }
+    metal_encode_f16_matvec(st, enc, x, w, y, &params);
+    metal_msg_send_void0(st, enc, "endEncoding");
+    metal_msg_send_void0(st, cmd, "commit");
+    metal_msg_send_void0(st, cmd, "waitUntilCompleted");
+    return metal_msg_send_id0(st, cmd, "error") == nullptr ? GEIST_OK : GEIST_E_BACKEND;
+}
+
+[[nodiscard]] static enum geist_status metal_matvec_f16(struct geist_backend      *be,
+                                                        const struct geist_tensor *x,
+                                                        const struct geist_tensor *w,
+                                                        struct geist_tensor       *y) {
+    return metal_f16_linear(be, x, w, y, false);
+}
+
+[[nodiscard]] static enum geist_status metal_matmul_f16(struct geist_backend      *be,
+                                                        const struct geist_tensor *x,
+                                                        const struct geist_tensor *w,
+                                                        struct geist_tensor       *y) {
+    return metal_f16_linear(be, x, w, y, true);
 }
 
 static bool metal_tensor_is_dense_3d_dtype(const struct geist_tensor *t,
@@ -8420,6 +8957,10 @@ metal_command_sequence_end(struct geist_backend *be, int token, bool submit) {
     const char *pipeline_env = getenv("GEIST_METAL_PIPELINE");
     st->seq_rotate_every     = pipeline_env != nullptr ? (uint32_t) atoi(pipeline_env) : 192u;
     st->profile_enabled      = metal_env_enabled("GEIST_METAL_PROFILE");
+    /* ponytail: I2_S ternary decode is correct (MMLU parity) but ~24 t/s cool,
+     * far below the perf bar — ship experimental, opt-in only. Remove the gate
+     * once the fused-kernel rework lands. */
+    st->use_i2s              = metal_env_enabled("GEIST_METAL_I2S");
 
     enum geist_status s = metal_load_runtime(be, st);
     if (s != GEIST_OK) {
@@ -8456,14 +8997,15 @@ metal_command_sequence_end(struct geist_backend *be, int token, bool submit) {
 static enum geist_support metal_supports_op(struct geist_backend                *be,
                                             const struct geist_op_support_query *query) {
 
-    (void) be;
     if (query == nullptr || query->op != GEIST_OP_LINEAR || query->input_count < 2) {
         return GEIST_SUPPORT_NONE;
     }
+    const bool i2s_ok = be != nullptr && be->state != nullptr && ((struct metal_state *) be->state)->use_i2s;
     const struct geist_tensor_format *x_fmt = &query->inputs[0];
     const struct geist_tensor_format *w_fmt = &query->inputs[1];
     if (x_fmt->dtype == GEIST_DTYPE_F32 && x_fmt->layout == GEIST_LAYOUT_DENSE &&
-        (w_fmt->dtype == GEIST_DTYPE_Q4_K || w_fmt->dtype == GEIST_DTYPE_Q6_K) &&
+        (w_fmt->dtype == GEIST_DTYPE_Q4_K || w_fmt->dtype == GEIST_DTYPE_Q6_K ||
+         (w_fmt->dtype == GEIST_DTYPE_I2_S && i2s_ok)) &&
         w_fmt->layout == GEIST_LAYOUT_BLOCK_QUANTIZED) {
         return GEIST_SUPPORT_NATIVE;
     }
@@ -8524,6 +9066,26 @@ static void metal_linear_mN(const float               *x,
             case GEIST_DTYPE_Q6_K:
                 dequant_q6_K_row(base + j * n_in / Q6_K_BLOCK_ELEMS * Q6_K_BLOCK_BYTES, row, n_in);
                 break;
+            case GEIST_DTYPE_I2_S: {
+                /* ternary, per-TENSOR fp32 scale at the tail (n_in*n_out/4),
+                 * four 2-bit fields per byte REVERSE order (elem 32*g+bb at
+                 * shift 6-2g). Mirrors cpu_scalar/weight_resolve.c. */
+                float scale;
+                memcpy(&scale, base + n_in * n_out / 4, sizeof scale);
+                const uint8_t *Wr = base + j * (n_in / 4);
+                for (size_t b = 0; b < n_in / 256; b++) {
+                    const uint8_t *qs = Wr + b * 64;
+                    for (size_t h = 0; h < 2; h++)
+                        for (size_t bb = 0; bb < 32; bb++) {
+                            const uint8_t byte = qs[h * 32 + bb];
+                            for (size_t g = 0; g < 4; g++) {
+                                const int trit = (int) ((byte >> (6 - 2 * g)) & 3) - 1;
+                                row[b * 256 + h * 128 + g * 32 + bb] = (float) trit * scale;
+                            }
+                        }
+                }
+                break;
+            }
             default:
                 memset(row, 0, n_in * sizeof(float));
                 break;
@@ -8574,6 +9136,15 @@ static void metal_linear_mN(const float               *x,
         break;
     case GEIST_DTYPE_Q6_K:
         s = metal_matmul_q6k(be, &tx, &tw, &ty);
+        break;
+    case GEIST_DTYPE_I2_S:
+        s = metal_matmul_i2s(be, &tx, &tw, &ty);
+        break;
+    case GEIST_DTYPE_F16:
+        tw.layout    = GEIST_LAYOUT_DENSE;
+        tw.stride[0] = (int64_t) n_in;
+        tw.stride[1] = 1;
+        s            = metal_matmul_f16(be, &tx, &tw, &ty);
         break;
     case GEIST_DTYPE_F32:
         tw.layout    = GEIST_LAYOUT_DENSE;
@@ -8699,6 +9270,11 @@ static void metal_linear_debug_stats(const float               *x,
             return metal_matvec_q4k(be, &x1, t_w, &y1);
         case GEIST_DTYPE_Q6_K:
             return metal_matvec_q6k(be, &x1, t_w, &y1);
+        case GEIST_DTYPE_I2_S:
+            return ((struct metal_state *) be->state)->use_i2s ? metal_matvec_i2s(be, &x1, t_w, &y1)
+                                      : GEIST_E_UNSUPPORTED;
+        case GEIST_DTYPE_F16:
+            return metal_matvec_f16(be, &x1, t_w, &y1);
         case GEIST_DTYPE_F32:
             return metal_matvec_f32_dense(be, &x1, t_w, &y1);
         default:
@@ -8710,6 +9286,10 @@ static void metal_linear_debug_stats(const float               *x,
         return metal_matmul_q4k(be, x, t_w, y);
     case GEIST_DTYPE_Q6_K:
         return metal_matmul_q6k(be, x, t_w, y);
+    case GEIST_DTYPE_I2_S:
+        return ((struct metal_state *) be->state)->use_i2s ? metal_matmul_i2s(be, x, t_w, y) : GEIST_E_UNSUPPORTED;
+    case GEIST_DTYPE_F16:
+        return metal_matmul_f16(be, x, t_w, y);
     case GEIST_DTYPE_F32:
         return metal_matmul_f32_dense(be, x, t_w, y);
     default:
@@ -8762,8 +9342,14 @@ static void metal_parallel_region_end(struct geist_backend *be, int token) {
         return GEIST_E_INVALID_ARG;
     }
     switch ((enum geist_dtype) w->dtype) {
+    case GEIST_DTYPE_I2_S:
+        if (be == nullptr || be->state == nullptr || !((struct metal_state *) be->state)->use_i2s) {
+            return GEIST_E_UNSUPPORTED; /* experimental, opt-in via GEIST_METAL_I2S */
+        }
+        [[fallthrough]];
     case GEIST_DTYPE_Q4_K:
     case GEIST_DTYPE_Q6_K:
+    case GEIST_DTYPE_F16:
     case GEIST_DTYPE_F32:
         w->linear_m1 = metal_linear_m1;
         w->linear_mN = metal_linear_mN;
@@ -8797,7 +9383,7 @@ static const struct geist_backend_vtbl metal_vtbl = {
         .gelu_tanh               = metal_gelu_tanh,
         .gelu_tanh_mul           = metal_gelu_tanh_mul,
         .gelu_tanh_mul_scaled    = nullptr,
-        .relu_squared            = nullptr,
+        .relu_squared            = metal_relu_squared,
         .silu                    = nullptr,
         .rope_apply              = metal_rope_apply,
         .embedding_lookup        = metal_embedding_lookup,
